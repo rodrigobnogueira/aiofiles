@@ -55,19 +55,21 @@ _END = object()
 class AsyncScandirIterator(AsyncIterator[os.DirEntry]):
     """Async iterator/context manager wrapper around ``os.scandir`` results."""
 
-    __slots__ = ("_iterator", "_loop", "_executor", "_lock")
+    __slots__ = ("_iterator", "_ref_loop", "_executor", "_lock")
 
     def __init__(self, iterator: Any, loop: Any, executor: Any) -> None:
         self._iterator = iterator
-        self._loop = loop
+        self._ref_loop = loop
         self._executor = executor
         # The ``os.scandir`` iterator is not thread-safe, and cancelling an
         # ``await`` does not stop the worker thread running it. Every call into
         # the iterator holds this lock, so closing it waits for an in-flight
-        # ``next()`` instead of releasing the handle under it. It is re-entrant
-        # so that a signal handler or finalizer closing the iterator on the
-        # thread already holding it does not deadlock.
-        self._lock = threading.RLock()
+        # ``next()`` instead of releasing the handle under it.
+        self._lock = threading.Lock()
+
+    @property
+    def _loop(self) -> Any:
+        return self._ref_loop or get_running_loop()
 
     def __aiter__(self) -> "AsyncScandirIterator":
         return self
@@ -92,7 +94,7 @@ class AsyncScandirIterator(AsyncIterator[os.DirEntry]):
         exc_type: Optional[type[BaseException]],
         exc_val: Optional[BaseException],
         exc_tb: Optional[TracebackType],
-    ) -> bool:
+    ) -> Optional[bool]:
         return await self._loop.run_in_executor(
             self._executor, self.__exit__, exc_type, exc_val, exc_tb
         )
@@ -112,7 +114,7 @@ class AsyncScandirIterator(AsyncIterator[os.DirEntry]):
         exc_type: Optional[type[BaseException]],
         exc_val: Optional[BaseException],
         exc_tb: Optional[TracebackType],
-    ) -> bool:
+    ) -> Optional[bool]:
         with self._lock:
             return self._iterator.__exit__(exc_type, exc_val, exc_tb)
 
@@ -129,9 +131,7 @@ def _wrap_scandir():
     async def run(
         *args: Any, loop: Any = None, executor: Any = None, **kwargs: Any
     ) -> AsyncScandirIterator:
-        if loop is None:
-            loop = get_running_loop()
-        iterator = await loop.run_in_executor(
+        iterator = await (loop or get_running_loop()).run_in_executor(
             executor, partial(os.scandir, *args, **kwargs)
         )
         return AsyncScandirIterator(iterator, loop, executor)
